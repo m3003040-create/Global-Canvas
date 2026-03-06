@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Global Pixel Canvas</title>
+    <style>
+        /* === ДИЗАЙН (CSS) === */
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden; /* Убираем прокрутку */
+            background-color: #a4d8fa; /* Голубой цвет океана */
+            font-family: sans-serif;
+            user-select: none;
+        }
+
+        #worldCanvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            cursor: crosshair;
+        }
+
+        #ui-container {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(255, 255, 255, 0.95);
+            padding: 15px;
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 10px;
+        }
+
+        #palette {
+            display: flex;
+            gap: 10px;
+        }
+
+        .color-swatch {
+            width: 35px;
+            height: 35px;
+            border-radius: 50%;
+            cursor: pointer;
+            border: 3px solid transparent;
+            transition: transform 0.1s;
+        }
+
+        .color-swatch:hover {
+            transform: scale(1.1);
+        }
+
+        .color-swatch.active {
+            border-color: #333;
+            transform: scale(1.15);
+        }
+
+        #clearBtn {
+            background: #ff4757;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: bold;
+            transition: background 0.2s;
+        }
+
+        #clearBtn:hover {
+            background: #ff6b81;
+        }
+        
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 24px;
+            font-weight: bold;
+            color: #333;
+            background: rgba(255,255,255,0.8);
+            padding: 20px;
+            border-radius: 10px;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <canvas id="worldCanvas"></canvas>
+    
+    <div id="loading">Загрузка карты мира...</div>
+
+    <div id="ui-container">
+        <div id="palette">
+            <div class="color-swatch active" style="background-color: #ff0000;" data-color="#ff0000"></div>
+            <div class="color-swatch" style="background-color: #00ff00;" data-color="#00ff00"></div>
+            <div class="color-swatch" style="background-color: #0000ff;" data-color="#0000ff"></div>
+            <div class="color-swatch" style="background-color: #ffff00;" data-color="#ffff00"></div>
+            <div class="color-swatch" style="background-color: #ff00ff;" data-color="#ff00ff"></div>
+            <div class="color-swatch" style="background-color: #00ffff;" data-color="#00ffff"></div>
+            <div class="color-swatch" style="background-color: #000000;" data-color="#000000"></div>
+            <div class="color-swatch" style="background-color: #ffffff;" data-color="#ffffff"></div>
+        </div>
+        <button id="clearBtn">Удалить мои пиксели</button>
+    </div>
+
+    <script>
+        // === ЛОГИКА И ДВИЖОК (JS) ===
+        const canvas = document.getElementById('worldCanvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const PIXEL_SIZE = 4; // Размер пикселя
+        const MAP_URL = 'https://raw.githubusercontent.com/johan/world.geo.json/master/countries.geo.json';
+
+        // Невидимый холст для проверки суши/океана
+        const maskCanvas = document.createElement('canvas');
+        const maskCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+
+        // Состояние игры
+        let state = {
+            offsetX: 0,
+            offsetY: 0,
+            scale: 1,
+            isDragging: false,
+            dragStartX: 0,
+            dragStartY: 0,
+            currentColor: '#ff0000',
+            geoData: null,
+            pixels: {} // Сохраненные пиксели
+        };
+
+        // Запуск
+        function init() {
+            resizeCanvas();
+            window.addEventListener('resize', resizeCanvas);
+            
+            // Загрузка автосохранения
+            const savedPixels = localStorage.getItem('worldMapPixels');
+            if (savedPixels) state.pixels = JSON.parse(savedPixels);
+
+            setupUI();
+            setupInteractions();
+            loadMapData();
+        }
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            // Размер маски карты
+            maskCanvas.width = 4000; 
+            maskCanvas.height = 2000;
+            
+            // Центрируем при старте
+            if (state.scale === 1 && state.offsetX === 0) {
+                state.offsetX = canvas.width / 2 - maskCanvas.width / 2;
+                state.offsetY = canvas.height / 2 - maskCanvas.height / 2;
+            }
+            render();
+        }
+
+        // Загрузка границ стран
+        async function loadMapData() {
+            try {
+                const response = await fetch(MAP_URL);
+                state.geoData = await response.json();
+                document.getElementById('loading').style.display = 'none';
+                drawMapToMask();
+                render();
+            } catch (e) {
+                document.getElementById('loading').innerText = 'Ошибка загрузки карты!';
+                console.error("Ошибка:", e);
+            }
+        }
+
+        // Перевод координат GPS в пиксели (Меркатор)
+        function project(lon, lat) {
+            const width = maskCanvas.width;
+            const height = maskCanvas.height;
+            const x = (lon + 180) * (width / 360);
+            const latRad = lat * Math.PI / 180;
+            const mercN = Math.log(Math.tan((Math.PI / 4) + (latRad / 2)));
+            const y = (height / 2) - (width * mercN / (2 * Math.PI));
+            return { x, y };
+        }
+
+        // Отрисовка маски (суша - белая, границы - серые)
+        function drawMapToMask() {
+            maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+            maskCtx.fillStyle = '#ffffff'; 
+            maskCtx.strokeStyle = '#cccccc'; 
+            maskCtx.lineWidth = 1;
+
+            state.geoData.features.forEach(feature => {
+                if (!feature.geometry) return;
+                const type = feature.geometry.type;
+                const coords = feature.geometry.coordinates;
+
+                if (type === 'Polygon') {
+                    drawPolygon(coords[0]);
+                } else if (type === 'MultiPolygon') {
+                    coords.forEach(polygon => drawPolygon(polygon[0]));
+                }
+            });
+        }
+
+        function drawPolygon(points) {
+            maskCtx.beginPath();
+            points.forEach((point, index) => {
+                const pos = project(point[0], point[1]);
+                if (index === 0) maskCtx.moveTo(pos.x, pos.y);
+                else maskCtx.lineTo(pos.x, pos.y);
+            });
+            maskCtx.closePath();
+            maskCtx.fill();
+            maskCtx.stroke();
+        }
+
+        // Отрисовка на экран
+        function render() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.save();
+            
+            // Зум и перемещение
+            ctx.translate(state.offsetX, state.offsetY);
+            ctx.scale(state.scale, state.scale);
+
+            // Рисуем сушу
+            if (state.geoData) ctx.drawImage(maskCanvas, 0, 0);
+
+            // Рисуем пиксели игроков
+            for (const key in state.pixels) {
+                const [x, y] = key.split('_').map(Number);
+                ctx.fillStyle = state.pixels[key];
+                ctx.fillRect(x, y, PIXEL_SIZE, PIXEL_SIZE);
+            }
+
+            ctx.restore();
+        }
+
+        // Управление мышью
+        function setupInteractions() {
+            // Зум колесиком
+            canvas.addEventListener('wheel', (e) => {
+                e.preventDefault();
+                const zoomIntensity = 0.1;
+                const mouseX = e.clientX;
+                const mouseY = e.clientY;
+                const worldX = (mouseX - state.offsetX) / state.scale;
+                const worldY = (mouseY - state.offsetY) / state.scale;
+
+                if (e.deltaY < 0) state.scale *= (1 + zoomIntensity); // Приблизить
+                else state.scale /= (1 + zoomIntensity); // Отдалить
+
+                state.scale = Math.min(Math.max(0.2, state.scale), 30); // Лимиты зума
+                state.offsetX = mouseX - worldX * state.scale;
+                state.offsetY = mouseY - worldY * state.scale;
+                render();
+            }, { passive: false });
+
+            // Зажатие мыши
+            canvas.addEventListener('mousedown', (e) => {
+                // Правая кнопка или Shift = перемещение камеры
+                if (e.button === 2 || e.shiftKey) { 
+                    state.isDragging = true;
+                    state.dragStartX = e.clientX - state.offsetX;
+                    state.dragStartY = e.clientY - state.offsetY;
+                    canvas.style.cursor = 'grabbing';
+                } else if (e.button === 0) {
+                    // Левая кнопка = рисование
+                    drawPixelAt(e.clientX, e.clientY);
+                }
+            });
+
+            // Движение мыши
+            canvas.addEventListener('mousemove', (e) => {
+                if (state.isDragging) {
+                    state.offsetX = e.clientX - state.dragStartX;
+                    state.offsetY = e.clientY - state.dragStartY;
+                    render();
+                } else if (e.buttons === 1 && !e.shiftKey) { 
+                    drawPixelAt(e.clientX, e.clientY);
+                }
+            });
+
+            // Отпускание мыши
+            window.addEventListener('mouseup', () => {
+                state.isDragging = false;
+                canvas.style.cursor = 'crosshair';
+            });
+
+            // Отключаем контекстное меню для удобного перемещения правой кнопкой
+            canvas.addEventListener('contextmenu', e => e.preventDefault());
+        }
+
+        // Рисование пикселя
+        function drawPixelAt(screenX, screenY) {
+            if (!state.geoData) return;
+
+            const worldX = (screenX - state.offsetX) / state.scale;
+            const worldY = (screenY - state.offsetY) / state.scale;
+
+            if (worldX < 0 || worldX >= maskCanvas.width || worldY < 0 || worldY >= maskCanvas.height) return;
+
+            const gridX = Math.floor(worldX / PIXEL_SIZE) * PIXEL_SIZE;
+            const gridY = Math.floor(worldY / PIXEL_SIZE) * PIXEL_SIZE;
+
+            // Проверка на океан (если альфа-канал маски = 0, значит вода)
+            const pixelData = maskCtx.getImageData(gridX, gridY, 1, 1).data;
+            if (pixelData[3] === 0) return; 
+
+            // Сохранение и отрисовка
+            const key = `${gridX}_${gridY}`;
+            state.pixels[key] = state.currentColor;
+            localStorage.setItem('worldMapPixels', JSON.stringify(state.pixels)); // Автосохранение
+            
+            // Быстрая дорисовка без полного рендера для производительности
+            ctx.save();
+            ctx.translate(state.offsetX, state.offsetY);
+            ctx.scale(state.scale, state.scale);
+            ctx.fillStyle = state.currentColor;
+            ctx.fillRect(gridX, gridY, PIXEL_SIZE, PIXEL_SIZE);
+            ctx.restore();
+        }
+
+        // Интерфейс палитры
+        function setupUI() {
+            const swatches = document.querySelectorAll('.color-swatch');
+            swatches.forEach(swatch => {
+                swatch.addEventListener('click', (e) => {
+                    swatches.forEach(s => s.classList.remove('active'));
+                    e.target.classList.add('active');
+                    state.currentColor = e.target.getAttribute('data-color');
+                });
+            });
+
+            document.getElementById('clearBtn').addEventListener('click', () => {
+                if(confirm('Точно удалить все нарисованные пиксели?')) {
+                    state.pixels = {};
+                    localStorage.removeItem('worldMapPixels');
+                    render();
+                }
+            });
+        }
+
+        init();
+    </script>
+</body>
+</html>
